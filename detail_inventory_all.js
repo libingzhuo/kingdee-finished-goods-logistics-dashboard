@@ -1,0 +1,1 @@
+window.DETAIL_DATA=window.DETAIL_DATA||{};window.DETAIL_DATA["inventory"]=(window.DETAIL_DATA["inventory"]||[]).concat([]);

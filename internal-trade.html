@@ -6,6 +6,7 @@
 <p class="muted">历史组织内交易 · 按原单客户显示 · 独立统计</p>
 <div class="panel"><div class="toolbar"><input id="query" placeholder="搜索单号、客户、物料、日期">
 <button id="prev" type="button">上一页</button><button id="next" type="button">下一页</button>
+<button class="link" id="excel" type="button">导出 Excel</button>
 <span id="summary" aria-live="polite"></span></div>
 <div class="table-wrap"><table><thead><tr><th>日期</th><th>单号</th><th>客户</th><th>物料编码</th><th>品名</th><th>数量</th><th>单位</th><th>含税金额</th></tr></thead>
 <tbody id="rows"></tbody></table></div></div></main>
@@ -14,9 +15,14 @@ const data = JSON.parse(document.getElementById("data").textContent);
 const query = document.getElementById("query"), body = document.getElementById("rows");
 const prev = document.getElementById("prev"), next = document.getElementById("next");
 let page = 0;
-function draw() {
+const excel = document.getElementById("excel");
+function filteredRows() {
   const keyword = query.value.trim().toLowerCase();
-  const matched = data.filter(row => row.some(value => String(value ?? "").toLowerCase().includes(keyword)));
+  return data.filter(row => row.some(value => String(value ?? "").toLowerCase().includes(keyword)));
+}
+function draw() {
+  const matched = filteredRows();
+  excel.disabled = !matched.length;
   const totals = new Map();
   for (const row of matched) totals.set(row[6], (totals.get(row[6]) || 0) + row[5]);
   const quantities = [...totals].map(([unit, value]) => value.toLocaleString("zh-CN") + unit);
@@ -33,6 +39,70 @@ function draw() {
   prev.disabled = page === 0;
   next.disabled = (page + 1) * 100 >= matched.length;
 }
+function excelFile(rows) {
+  const ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+  const rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  const pkg = "http://schemas.openxmlformats.org/package/2006/relationships";
+  const escapeXml = value => String(value ?? "").replace(/[&<>]/g, char =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[char]);
+  const sheet = rows.map(row => "<row>" + row.map(value =>
+    typeof value === "number" && Number.isFinite(value)
+      ? "<c><v>" + value + "</v></c>"
+      : '<c t="inlineStr"><is><t xml:space="preserve">' + escapeXml(value) + "</t></is></c>"
+  ).join("") + "</row>").join("");
+  const files = {
+    "[Content_Types].xml": '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>',
+    "_rels/.rels": '<Relationships xmlns="' + pkg + '"><Relationship Id="rId1" Type="' + rel + '/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+    "xl/workbook.xml": '<workbook xmlns="' + ns + '" xmlns:r="' + rel + '"><sheets><sheet name="内部交易" sheetId="1" r:id="rId1"/></sheets></workbook>',
+    "xl/_rels/workbook.xml.rels": '<Relationships xmlns="' + pkg + '"><Relationship Id="rId1" Type="' + rel + '/worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
+    "xl/worksheets/sheet1.xml": '<worksheet xmlns="' + ns + '"><sheetData>' + sheet + "</sheetData></worksheet>"
+  };
+  // An XLSX package is a ZIP archive. Store its XML parts without compression.
+  const encoder = new TextEncoder(), chunks = [], directory = [];
+  const crcTable = Uint32Array.from({length: 256}, (_, index) => {
+    for (let bit = 0; bit < 8; bit++) index = (index >>> 1) ^ ((index & 1) ? 0xedb88320 : 0);
+    return index;
+  });
+  function header(length, fields) {
+    const bytes = new Uint8Array(length), view = new DataView(bytes.buffer);
+    for (const [width, position, value] of fields) {
+      if (width === 4) view.setUint32(position, value, true);
+      else view.setUint16(position, value, true);
+    }
+    return bytes;
+  }
+  let offset = 0, directorySize = 0;
+  for (const [path, content] of Object.entries(files)) {
+    const name = encoder.encode(path), bytes = encoder.encode(content);
+    let crc = 0xffffffff;
+    for (const byte of bytes) crc = (crc >>> 8) ^ crcTable[(crc ^ byte) & 255];
+    crc ^= 0xffffffff;
+    const local = header(30, [[4,0,0x04034b50],[2,4,20],[4,14,crc],
+      [4,18,bytes.length],[4,22,bytes.length],[2,26,name.length]]);
+    const central = header(46, [[4,0,0x02014b50],[2,4,20],[2,6,20],[4,16,crc],
+      [4,20,bytes.length],[4,24,bytes.length],[2,28,name.length],[4,42,offset]]);
+    chunks.push(local, name, bytes);
+    directory.push(central, name);
+    offset += local.length + name.length + bytes.length;
+    directorySize += central.length + name.length;
+  }
+  const count = Object.keys(files).length;
+  const end = header(22, [[4,0,0x06054b50],[2,8,count],[2,10,count],
+    [4,12,directorySize],[4,16,offset]]);
+  return new Blob([...chunks, ...directory, end],
+    {type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"});
+}
+excel.addEventListener("click", () => {
+  const matched = filteredRows();
+  if (!matched.length) return;
+  const headings = ["日期", "单号", "客户", "物料编码", "品名", "数量", "单位", "含税金额"];
+  const url = URL.createObjectURL(excelFile([headings, ...matched]));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "素华和素天下交易数据.xlsx";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
 query.addEventListener("input", () => { page = 0; draw(); });
 prev.addEventListener("click", () => { page--; draw(); });
 next.addEventListener("click", () => { page++; draw(); });
